@@ -6,7 +6,27 @@ const CameraPoseDetector = ({ onPoseDetected }) => {
   const canvasRef = useRef(null);
   const [session, setSession] = useState(null);
 
-  // 加载 ONNX 模型（模型需放在 public 文件夹下，路径为 /yolov8n-pose.onnx）
+  // 1. 自定义关键点标签（16个，与你的标注完全一致）
+  const CUSTOM_KEYPOINT_LABELS = [
+    'left_hand', 'right_hand',
+    'left_elbow', 'right_elbow',
+    'left_shoulder', 'right_shoulder',
+    'left_hip', 'right_hip',
+    'left_knee', 'right_knee',
+    'left_ankle', 'right_ankle',
+    'left_heel', 'right_heel',
+    'left_foot-index', 'right_foot-index'
+  ];
+
+  // 2. 新增：动作完整性判断阈值（可根据你的标注数据微调）
+  const COMPLETION_THRESHOLDS = {
+    pushup: 0.8,        // 俯卧撑完成度≥80% → pushup_complete
+    seated_row: 0.7,    // 坐姿划船完成度≥70% → seated_row_complete
+    seated_shoulder_press: 0.7, // 坐姿肩推完成度≥70% → seated_shoulder_press_complete
+    squat: 0.75         // 深蹲完成度≥75% → squat_complete
+  };
+
+  // 加载 ONNX 模型（保持原逻辑）
   useEffect(() => {
     const loadModel = async () => {
       try {
@@ -21,7 +41,7 @@ const CameraPoseDetector = ({ onPoseDetected }) => {
     loadModel();
   }, []);
 
-  // 初始化摄像头并启动推理流程
+  // 初始化摄像头（保持原逻辑）
   useEffect(() => {
     const initCamera = async () => {
       if (navigator.mediaDevices && session) {
@@ -44,7 +64,7 @@ const CameraPoseDetector = ({ onPoseDetected }) => {
     if (session) initCamera();
   }, [session]);
 
-  // 模型推理主逻辑（持续从摄像头取帧、推理、后处理）
+  // 模型推理主逻辑（保持原逻辑）
   const startInference = async () => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
@@ -58,16 +78,16 @@ const CameraPoseDetector = ({ onPoseDetected }) => {
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
         const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
 
-        // 2. 图像预处理（转为模型所需的张量格式）
+        // 2. 图像预处理（保持原逻辑）
         const tensor = preprocessImage(imageData);
 
-        // 3. 执行模型推理
+        // 3. 执行模型推理（保持原逻辑）
         try {
           console.log('执行模型推理...');
           const feeds = { images: tensor };
           const results = await session.run(feeds);
 
-          // 4. 结果后处理（提取关键点、识别动作）
+          // 4. 结果后处理（修改：新增完整性判断，输出8种动作类型）
           const poses = postprocessResults(results, canvas.width, canvas.height);
           onPoseDetected(poses);
         } catch (error) {
@@ -80,9 +100,8 @@ const CameraPoseDetector = ({ onPoseDetected }) => {
     infer();
   };
 
-  // 图像预处理：缩放、归一化、调整通道顺序
+  // 图像预处理（保持原逻辑）
   const preprocessImage = (imageData) => {
-    // 创建临时画布，将图像缩放到模型输入尺寸（640x640）
     const tempCanvas = document.createElement('canvas');
     tempCanvas.width = 640;
     tempCanvas.height = 640;
@@ -94,24 +113,134 @@ const CameraPoseDetector = ({ onPoseDetected }) => {
     );
     const resizedData = tempCtx.getImageData(0, 0, 640, 640);
 
-    // 归一化：将像素值从 0-255 转为 0-1
     const data = new Float32Array(640 * 640 * 3);
     for (let i = 0; i < resizedData.data.length; i += 4) {
-      // 取 RGB 通道（忽略 Alpha 通道）
       data[i / 4 * 3] = resizedData.data[i] / 255.0;
       data[i / 4 * 3 + 1] = resizedData.data[i + 1] / 255.0;
       data[i / 4 * 3 + 2] = resizedData.data[i + 2] / 255.0;
     }
 
-    // 返回 ONNX Runtime 所需的张量：形状为 [1, 3, 640, 640]
     return new ort.Tensor('float32', data, [1, 3, 640, 640]);
   };
 
-  // 结果后处理：解析模型输出，提取人体关键点和动作
+  // ------------------------------ 新增：动作完整性计算工具函数 ------------------------------
+  // 计算两点欧氏距离
+  const calculateDistance = (p1, p2) => {
+    if (!p1 || !p2) return 0;
+    return Math.sqrt(Math.pow(p1.x - p2.x, 2) + Math.pow(p1.y - p2.y, 2));
+  };
+
+  // 计算三点形成的角度（度）
+  const calculateAngle = (p1, p2, p3) => {
+    if (!p1 || !p2 || !p3) return 0;
+    const v1 = { x: p1.x - p2.x, y: p1.y - p2.y };
+    const v2 = { x: p3.x - p2.x, y: p3.y - p2.y };
+    const dotProduct = v1.x * v2.x + v1.y * v2.y;
+    const mag1 = Math.sqrt(v1.x ** 2 + v1.y ** 2);
+    const mag2 = Math.sqrt(v2.x ** 2 + v2.y ** 2);
+    const cosAngle = Math.max(-1, Math.min(1, dotProduct / (mag1 * mag2)));
+    return Math.acos(cosAngle) * (180 / Math.PI);
+  };
+
+  // 3. 新增：计算单个动作的完成度（0~1，越高越完整）
+  const calculateActionCompletion = (baseAction, keypoints) => {
+    // 关键点映射：按标签快速查询
+    const kpMap = keypoints.reduce((map, kp) => {
+      map[kp.label] = kp;
+      return map;
+    }, {});
+
+    switch (baseAction) {
+      // 俯卧撑完成度：肘部角度（下降深度）+ 躯干平直度
+      case 'pushup':
+        const pushupElbowAngle = calculateAngle(kpMap.left_shoulder, kpMap.left_elbow, kpMap.left_hand);
+        const torsoAngle = calculateAngle(kpMap.left_shoulder, kpMap.left_hip, kpMap.left_knee); // 躯干是否平直
+        return Math.max(0, Math.min(1,
+          (180 - pushupElbowAngle) / 180 * 0.7 + // 肘部角度贡献70%（角度越小，下降越深）
+          (180 - Math.abs(torsoAngle - 180)) / 180 * 0.3 // 躯干平直度贡献30%（越直越好）
+        ));
+
+      // 坐姿划船完成度：手-髋距离（拉近距离）+ 肘部角度
+      case 'seated_row':
+        const handHipDist = calculateDistance(kpMap.left_hand, kpMap.left_hip);
+        const shoulderHipDist = calculateDistance(kpMap.left_shoulder, kpMap.left_hip);
+        const rowElbowAngle = calculateAngle(kpMap.left_shoulder, kpMap.left_elbow, kpMap.left_hand);
+        return Math.max(0, Math.min(1,
+          (1 - handHipDist / shoulderHipDist) * 0.6 + // 手越近髋，完成度越高（贡献60%）
+          (180 - rowElbowAngle) / 180 * 0.4 // 肘部角度越小，拉得越紧（贡献40%）
+        ));
+
+      // 坐姿肩推完成度：手-肩高度（推起高度）+ 肘部角度
+      case 'seated_shoulder_press':
+        const isHandAboveShoulder = kpMap.left_hand.y < kpMap.left_shoulder.y - 10; // 手高于肩（容差10px）
+        const pressElbowAngle = calculateAngle(kpMap.left_shoulder, kpMap.left_elbow, kpMap.left_hand);
+        return Math.max(0, Math.min(1,
+          (isHandAboveShoulder ? 0.6 : 0) + // 手高于肩得60%基础分
+          (180 - pressElbowAngle) / 180 * 0.4 // 肘部角度越大，推得越直（贡献40%）
+        ));
+
+      // 深蹲完成度：髋-膝位置（蹲深程度）+ 膝盖角度
+      case 'squat':
+        const isHipBelowKnee = kpMap.left_hip.y > kpMap.left_knee.y + 10; // 髋部低于膝（容差10px）
+        const squatKneeAngle = calculateAngle(kpMap.left_hip, kpMap.left_knee, kpMap.left_ankle);
+        return Math.max(0, Math.min(1,
+          (isHipBelowKnee ? 0.5 : 0) + // 髋低于膝得50%基础分
+          (180 - squatKneeAngle) / 180 * 0.5 // 膝盖角度越小，蹲得越深（贡献50%）
+        ));
+
+      default:
+        return 0;
+    }
+  };
+
+  // ------------------------------ 修改：动作识别逻辑（新增完整性判断） ------------------------------
+  // 识别基础动作类型（pushup/seated_row等）
+  const detectBaseAction = (keypoints) => {
+    const kpMap = keypoints.reduce((map, kp) => {
+      map[kp.label] = kp;
+      return map;
+    }, {});
+
+    // 俯卧撑判断（原逻辑优化）
+    const isPushup = () => {
+      const elbowAngle = calculateAngle(kpMap.left_shoulder, kpMap.left_elbow, kpMap.left_hand);
+      return elbowAngle < 120 && kpMap.left_shoulder.y > kpMap.left_hip.y * 0.95;
+    };
+
+    // 坐姿划船判断（原逻辑优化）
+    const isSeatedRow = () => {
+      const elbowAngle = calculateAngle(kpMap.left_shoulder, kpMap.left_elbow, kpMap.left_hand);
+      const handHipDist = calculateDistance(kpMap.left_hand, kpMap.left_hip);
+      const shoulderHipDist = calculateDistance(kpMap.left_shoulder, kpMap.left_hip);
+      return elbowAngle < 130 && handHipDist < shoulderHipDist * 1.2;
+    };
+
+    // 坐姿肩推判断（原逻辑优化）
+    const isSeatedShoulderPress = () => {
+      const elbowAngle = calculateAngle(kpMap.left_shoulder, kpMap.left_elbow, kpMap.left_hand);
+      return elbowAngle > 90 && kpMap.left_hand.y < kpMap.left_shoulder.y * 1.1;
+    };
+
+    // 深蹲判断（原逻辑优化）
+    const isSquat = () => {
+      const avgKneeAngle = (
+        calculateAngle(kpMap.left_hip, kpMap.left_knee, kpMap.left_ankle) +
+        calculateAngle(kpMap.right_hip, kpMap.right_knee, kpMap.right_ankle)
+      ) / 2;
+      return avgKneeAngle < 150 && kpMap.left_hip.y > kpMap.left_knee.y * 0.9;
+    };
+
+    if (isPushup()) return 'pushup';
+    if (isSeatedRow()) return 'seated_row';
+    if (isSeatedShoulderPress()) return 'seated_shoulder_press';
+    if (isSquat()) return 'squat';
+    return 'unknown';
+  };
+
+  // ------------------------------ 修改：结果后处理（输出8种动作类型） ------------------------------
   const postprocessResults = (results, origWidth, origHeight) => {
     const poses = [];
 
-    // YOLOv8n-pose 输出通常在 output0 中，需根据实际模型输出调整
     if (!results.output0) {
       console.error('模型输出中未找到 output0');
       return poses;
@@ -120,67 +249,56 @@ const CameraPoseDetector = ({ onPoseDetected }) => {
     const output = results.output0.data;
     const outputShape = results.output0.dims;
     if (outputShape.length !== 3) {
-      console.error('模型输出维度不符合预期，期望 [1, 57, N]，实际为', outputShape);
+      console.error('模型输出维度不符合预期，期望 [1, N, M]，实际为', outputShape);
       return poses;
     }
 
     const numDetections = outputShape[2];
     const numParamsPerDetection = outputShape[1];
 
-    // 解析每个检测结果
     for (let i = 0; i < numDetections; i++) {
       const detOffset = i * numParamsPerDetection;
       const confidence = output[detOffset + 4];
+      if (confidence < 0.5) continue; // 过滤低置信度结果
 
-      // 过滤低置信度检测结果
-      if (confidence < 0.5) continue;
-
-      // 提取检测框坐标（还原到原始图像尺寸）
+      // 提取检测框（原逻辑）
       const x1 = output[detOffset] * origWidth;
       const y1 = output[detOffset + 1] * origHeight;
       const x2 = output[detOffset + 2] * origWidth;
       const y2 = output[detOffset + 3] * origHeight;
 
-      // 提取 17 个人体关键点（每个点包含 x、y、置信度）
+      // 提取16个自定义关键点（原逻辑）
       const keypoints = [];
-      const keypointLabels = [
-        'nose', 'left_eye', 'right_eye', 'left_ear', 'right_ear',
-        'left_shoulder', 'right_shoulder', 'left_elbow', 'right_elbow',
-        'left_wrist', 'right_wrist', 'left_hip', 'right_hip',
-        'left_knee', 'right_knee', 'left_ankle', 'right_ankle'
-      ];
-      for (let j = 0; j < 17; j++) {
+      for (let j = 0; j < 16; j++) {
         const kpOffset = detOffset + 5 + j * 3;
         const x = output[kpOffset] * origWidth;
         const y = output[kpOffset + 1] * origHeight;
         const kpConf = output[kpOffset + 2];
-        keypoints.push({ x, y, label: keypointLabels[j], confidence: kpConf });
+        keypoints.push({
+          x,
+          y,
+          label: CUSTOM_KEYPOINT_LABELS[j],
+          confidence: kpConf
+        });
       }
 
-      // 简单识别动作（示例：根据肘部角度判断俯卧撑状态）
+      // 4. 新增：先识别基础动作，再判断完整性，输出8种类型
+      const baseAction = detectBaseAction(keypoints);
       let action = 'unknown';
-      const leftShoulder = keypoints.find(k => k.label === 'left_shoulder');
-      const leftElbow = keypoints.find(k => k.label === 'left_elbow');
-      const leftWrist = keypoints.find(k => k.label === 'left_wrist');
-      if (leftShoulder && leftElbow && leftWrist) {
-        // 计算肘部向量夹角
-        const v1 = [leftElbow.x - leftShoulder.x, leftElbow.y - leftShoulder.y];
-        const v2 = [leftElbow.x - leftWrist.x, leftElbow.y - leftWrist.y];
-        const dotProduct = v1[0] * v2[0] + v1[1] * v2[1];
-        const mag1 = Math.sqrt(v1[0] ** 2 + v1[1] ** 2);
-        const mag2 = Math.sqrt(v2[0] ** 2 + v2[1] ** 2);
-        const cosAngle = dotProduct / (mag1 * mag2);
-        const angle = Math.acos(cosAngle) * (180 / Math.PI);
-
-        // 根据角度判断俯卧撑状态
-        action = angle < 90 ? 'push_up_down' : 'push_up_up';
+      if (baseAction !== 'unknown') {
+        const completion = calculateActionCompletion(baseAction, keypoints);
+        // 根据完成度阈值判断动作类型（匹配你的8种标注）
+        action = completion >= COMPLETION_THRESHOLDS[baseAction]
+          ? `${baseAction}_complete`
+          : `${baseAction}_incomplete`;
       }
 
       poses.push({
         bbox: { x1, y1, x2, y2 },
         keypoints,
-        action,
-        confidence
+        action, // 输出结果：如pushup_complete/seated_row_incomplete
+        confidence,
+        completion: baseAction !== 'unknown' ? completion : 0 // 附带完成度数值（可选）
       });
     }
 
